@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+"""hookguard pre-push hook, docs + secret scanner.
+
+Two checks, both warn-only (never blocks the push):
+
+1. PERSON+ROLE CLAIMS, catches fabricated attributions in docs
+   "Alice Novak is the lead developer of X"
+
+2. API KEY PATTERNS, catches accidentally committed secrets
+   OpenAI sk-..., AWS AKIA..., GitHub ghp_..., etc.
+
+Install (global, applies to every repo):
+    mkdir -p ~/.git-templates/hooks
+    cp pre-push ~/.git-templates/hooks/pre-push
+    chmod +x ~/.git-templates/hooks/pre-push
+    git config --global core.hooksPath ~/.git-templates/hooks
+
+Install (single repo):
+    cp pre-push .git/hooks/pre-push
+    chmod +x .git/hooks/pre-push
+"""
+import re
+import subprocess
+import sys
+
+# ── Person + role claim patterns ─────────────────────────────────────────────
+
+CLAIM_RE = re.compile(
+    r'\b([A-Z][a-z]+ [A-Z][a-z]+)\s+'
+    r'(?:is|was|are|were)\s+(?:the\s+)?'
+    r'(?:lead\s+)?(?:developer|creator|author|founder|maintainer|ceo|cto|head)\b',
+    re.IGNORECASE,
+)
+
+CREATED_RE = re.compile(
+    r'\b([A-Z][a-z]+ [A-Z][a-z]+)\s+(?:created|founded|built|developed|wrote)\b',
+    re.IGNORECASE,
+)
+
+# ── API key / secret patterns ─────────────────────────────────────────────────
+
+SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("OpenAI",      re.compile(r'\bsk-[A-Za-z0-9]{20,}\b')),
+    ("Anthropic",   re.compile(r'\bsk-ant-[A-Za-z0-9\-_]{20,}\b')),
+    ("AWS key ID",  re.compile(r'\bAKIA[A-Z0-9]{16}\b')),
+    ("AWS secret",  re.compile(r'(?<![A-Za-z0-9/+])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])')),
+    ("GitHub",      re.compile(r'\b(ghp|gho|ghs|ghr)_[A-Za-z0-9]{36,}\b')),
+    ("HuggingFace", re.compile(r'\bhf_[A-Za-z0-9]{20,}\b')),
+    ("Stripe live", re.compile(r'\b(sk|pk)_live_[A-Za-z0-9]{20,}\b')),
+    ("SendGrid",    re.compile(r'\bSG\.[A-Za-z0-9\-_]{20,}\.[A-Za-z0-9\-_]{20,}\b')),
+    ("Google API",  re.compile(r'\bAIza[A-Za-z0-9\-_]{35}\b')),
+    ("NIM/NVIDIA",  re.compile(r'\bnvapi-[A-Za-z0-9\-_]{20,}\b')),
+    ("Generic JWT", re.compile(r'\beyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\b')),
+]
+
+DOC_EXTENSIONS = {'.md', '.rst', '.txt'}
+ALL_EXTENSIONS = {'.md', '.rst', '.txt', '.py', '.js', '.ts', '.go', '.rs',
+                  '.java', '.rb', '.php', '.sh', '.yaml', '.yml', '.toml',
+                  '.json', '.env', '.cfg', '.ini', '.conf'}
+
+# Lines containing these are skipped for secret scanning (test fixtures, docs)
+SECRET_ALLOWLIST_RE = re.compile(
+    r'(example|placeholder|your[_\-]?key|<.*>|\*{4,}|x{4,}|\.\.\.)',
+    re.IGNORECASE,
+)
+
+
+def get_pushed_range() -> str | None:
+    for line in sys.stdin:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        local_sha, remote_sha = parts[1], parts[3]
+        if all(c == '0' for c in remote_sha):
+            return f'HEAD~1..{local_sha}'
+        return f'{remote_sha}..{local_sha}'
+    return None
+
+
+def get_changed_files(ref_range: str, extensions: set[str]) -> list[str]:
+    result = subprocess.run(
+        ['git', 'diff', '--name-only', '--diff-filter=ACM', ref_range],
+        capture_output=True, text=True,
+    )
+    if result.returncode != 0:
+        return []
+    return [f for f in result.stdout.splitlines()
+            if any(f.endswith(ext) for ext in extensions)]
+
+
+def get_file_at_head(path: str) -> str:
+    result = subprocess.run(['git', 'show', f'HEAD:{path}'], capture_output=True, text=True)
+    return result.stdout if result.returncode == 0 else ''
+
+
+def scan_claims(content: str) -> list[tuple[int, str, str]]:
+    hits = []
+    for i, line in enumerate(content.splitlines(), 1):
+        for pattern in (CLAIM_RE, CREATED_RE):
+            m = pattern.search(line)
+            if m:
+                hits.append((i, m.group(1), line.rstrip()))
+                break
+    return hits
+
+
+def scan_secrets(content: str) -> list[tuple[int, str, str]]:
+    hits = []
+    for i, line in enumerate(content.splitlines(), 1):
+        if SECRET_ALLOWLIST_RE.search(line):
+            continue
+        for label, pattern in SECRET_PATTERNS:
+            m = pattern.search(line)
+            if m:
+                masked = line[:m.start()] + m.group()[:6] + '***' + line[m.end():]
+                hits.append((i, label, masked.rstrip()))
+                break
+    return hits
+
+
+def main() -> int:
+    ref_range = get_pushed_range()
+    if not ref_range:
+        return 0
+
+    claim_files = get_changed_files(ref_range, DOC_EXTENSIONS)
+    secret_files = get_changed_files(ref_range, ALL_EXTENSIONS)
+
+    claim_warnings: list[tuple[str, int, str, str]] = []
+    for path in claim_files:
+        for lineno, name, line in scan_claims(get_file_at_head(path)):
+            claim_warnings.append((path, lineno, name, line))
+
+    secret_warnings: list[tuple[str, int, str, str]] = []
+    for path in secret_files:
+        for lineno, label, line in scan_secrets(get_file_at_head(path)):
+            secret_warnings.append((path, lineno, label, line))
+
+    if claim_warnings:
+        print('\n\033[1;33m[hookguard] person+role claims, verify these are fictional:\033[0m')
+        for path, lineno, name, line in claim_warnings:
+            print(f'  {path}:{lineno}  ({name})')
+            print(f'    {line[:120]}')
+
+    if secret_warnings:
+        print('\n\033[1;31m[hookguard] possible API keys / secrets detected:\033[0m')
+        for path, lineno, label, line in secret_warnings:
+            print(f'  {path}:{lineno}  [{label}]')
+            print(f'    {line[:120]}')
+        print('\033[1;31m[hookguard] rotate any real keys before or after pushing.\033[0m')
+
+    if claim_warnings or secret_warnings:
+        print('\033[2m[hookguard] push continues, fix and repush if needed.\033[0m\n')
+
+    return 0  # warn-only, never blocks
+
+
+if __name__ == '__main__':
+    sys.exit(main())
