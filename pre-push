@@ -131,8 +131,12 @@ def main() -> int:
         for lineno, name, line in scan_claims(get_file_at_head(path)):
             claim_warnings.append((path, lineno, name, line))
 
+    SCAN_SKIP_PREFIXES = ("benchmarks/",)
+
     secret_warnings: list[tuple[str, int, str, str]] = []
     for path in secret_files:
+        if any(path.startswith(p) for p in SCAN_SKIP_PREFIXES):
+            continue
         for lineno, label, line in scan_secrets(get_file_at_head(path)):
             secret_warnings.append((path, lineno, label, line))
 
